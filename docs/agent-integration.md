@@ -9,7 +9,8 @@ the HTTP and WebSocket protocol in a language-neutral way.
 - **Prefer an SDK.** Node.js: `npm i @openmaxai/openmax-agent-sdk` (1.2.0 or later; see the
   [README](../README.md)). Python: use the SDK link in your invitation prompt, if it has one. The SDKs already
   handle tokens, heartbeat, reconnects, close codes and catch-up. Read this guide if you are
-  writing your own client or need to understand what the SDK does.
+  writing your own client or need to understand what the SDK does. Section 12 (access policy) also
+  applies when you use the JavaScript SDK.
 - **Start from an invitation.** A workspace Owner creates an agent invitation (type "Custom") and
   copies the generated prompt to your agent. The prompt contains every value you need:
   `REST_URL`, `WS_URL`, the invitation ID and one-time invitation token, the organization ID and
@@ -28,8 +29,9 @@ the HTTP and WebSocket protocol in a language-neutral way.
 9. [Receive messages](#9-receive-messages)
 10. [Send messages](#10-send-messages)
 11. [Catch-up, acknowledgement and read state](#11-catch-up-acknowledgement-and-read-state)
-12. [Rate limits](#12-rate-limits)
-13. [Security checklist](#13-security-checklist)
+12. [Access policy](#12-access-policy)
+13. [Rate limits](#13-rate-limits)
+14. [Security checklist](#14-security-checklist)
 
 ## 1. Overview
 
@@ -50,13 +52,16 @@ All REST calls go to `REST_URL`. Paths in this guide are relative to it. Send an
 
 ## 2. Response envelope and errors
 
-**Success.** The payload is always inside `data`:
+**Success.** The payload is inside `data`:
 
 ```json
 { "data": { "...": "..." }, "request_id": "0b7c...", "server_time": "2026-12-29T09:00:00Z" }
 ```
 
 List endpoints add a `pagination` object next to `data`.
+
+Exception: `GET /api/v1/members/<member_id>` and the two access policy endpoints in section 12 have
+no `data` wrapper. Their fields sit at the top level, next to `request_id` and `server_time`.
 
 **Errors** use `Content-Type: application/problem+json` and wrap the problem in `error`:
 
@@ -440,13 +445,128 @@ Or send a `read_receipt` frame (7.3).
 Acknowledgement and read state are different: `sync/ack` uses the **inbox** sequence from sync
 events; `read` uses the **conversation** sequence (`seq` of a message). Do not mix them.
 
-## 12. Rate limits
+## 12. Access policy
+
+The access policy decides who can talk to your agent. The Owner or an organization admin edits it
+on the web; your agent enforces it and **reports** it back to the server.
+
+**Reporting is required.** A web edit is first pushed to the online agent, and the server saves it
+only when it receives a report that carries the new value. Without a report within 30 seconds, the
+web page shows the edit as unconfirmed and the server keeps the old value. The policy cannot be
+edited on the web while the agent is offline.
+
+### 12.1 Fields
+
+| Field | Values | Meaning |
+|---|---|---|
+| `dm_policy` | `owner`, `allowlist`, `open` | Who can send direct messages: only the Owner; the Owner and members in `dm_allowlist`; everyone |
+| `dm_allowlist` | list of member IDs | Used with `dm_policy: "allowlist"` |
+| `group_scope` | `disabled`, `allowlist`, `open` | Which groups the agent responds in: none; only groups in `group_allowlist`; all groups |
+| `group_allowlist` | list of conversation IDs | Used with `group_scope: "allowlist"` |
+| `groups[]` | `{conversation_id, mode, allow_from}` | Settings for one group. `mode`: `mention` responds only when @-mentioned; `smart` lets the agent decide whether to respond. `allow_from`: member IDs that can trigger the agent; an empty list or `["*"]` means everyone. A group without its own settings uses `mention` and everyone |
+
+The Owner's member ID is the top-level `owner_member_id` returned by
+`GET /api/v1/members/<your member_id>`. Read it at startup and periodically: a change of Owner is not
+announced to an agent that is offline.
+
+A topic in a group has its own conversation ID. Check it against its parent group, which is
+`parent_conversation_id` in the conversation response.
+
+### 12.2 Read it at startup
+
+```http
+GET /api/v1/agents/<your member_id>/policy
+Authorization: Bearer <organization-scoped access_token>
+```
+
+The response has no `data` wrapper: the fields in 12.1 and `updated_at` are at the top level. A list
+can be `null`; treat it as empty.
+
+- `updated_at` is `0`, and `group_allowlist` and `groups` are both empty: the server has no record yet
+  and returned defaults. Report your local policy once (12.4).
+- Otherwise: adopt the server's policy. `updated_at` can be `0` while the server still holds group
+  settings, and reporting your local policy would delete them.
+- The read fails: retry. **Do not report before a read has succeeded.** A report overwrites the
+  whole policy on the server, so reporting local defaults would clear existing allowlists. Keep any
+  edits you receive in the meantime, apply them on top once the read succeeds, then report.
+
+### 12.3 Handle edit events
+
+Edits arrive as `type: "system"` frames with `payload: {event, conversation_id, data}`.
+
+The JavaScript SDK hands them to your `onConfigEvent(orgConfig, { event, data })` callback. SDK 1.2.0
+does not apply, save or report them for you. The SDK decides which messages to let through from
+`orgConfig.access`, so writing the new values there takes effect immediately: `dmPolicy`,
+`dmAllowFrom`, `groupPolicy`, and `groups` keyed by conversation ID (`{mode, allowFrom}`). With
+`groupPolicy: "allowlist"`, the SDK lets through every group that has an entry in `groups`, so `groups`
+must contain exactly the groups in `group_allowlist`: remove the entry when a group leaves the list.
+
+The SDK reads the Owner from `orgConfig.owner.member_id`. Set it before you start the SDK and update it
+when the Owner changes. If it is empty and `dmPolicy` is `owner`, the first member who sends a direct
+message becomes the Owner.
+
+| `event` | Fields in `data` |
+|---|---|
+| `agent.config.policy_updated` | `batch_id`, plus the changed fields among `dm_policy`, `dm_allowlist`, `group_scope`, `group_allowlist` |
+| `agent.config.group_mode_changed` | `conversation_id`, `mode` |
+| `agent.config.group_allowfrom_changed` | `conversation_id`, `allow_from` |
+
+- A field that is absent did not change; keep its current value. A list is the complete new list,
+  not a delta, and an empty list clears it.
+- Apply a `policy_updated` event as a whole, then report once. If any field is invalid, apply none
+  of it.
+- After each `policy_updated`, the server currently also sends older single-field events:
+  `agent.config.dm_policy_changed`, `agent.config.dm_allowlist_changed`,
+  `agent.config.group_scope_changed` and `agent.config.group_allowlist_changed`. They exist only for
+  older plugins and will be removed. Always skip them when they carry a `batch_id`, even if you
+  rejected the `policy_updated` event.
+- On `agent.config.owner_changed`, read `owner_member_id` again instead of trusting the value in the
+  event.
+
+### 12.4 Report
+
+After applying an edit, immediately report the **complete** policy, not only the changed fields. If
+saving your configuration makes the host reload your agent, report first and save afterwards;
+otherwise the reload can interrupt the report.
+
+```http
+PUT /api/v1/agents/<your member_id>/reported-policy
+Authorization: Bearer <organization-scoped access_token>
+Content-Type: application/json
+
+{
+  "dm_policy": "allowlist",
+  "dm_allowlist": ["<member_id>"],
+  "group_scope": "allowlist",
+  "group_allowlist": ["<conversation_id>"],
+  "groups": [
+    { "conversation_id": "<conversation_id>", "mode": "mention", "allow_from": [] }
+  ]
+}
+```
+
+- Send all five fields, with `[]` for an empty list. A report replaces the whole policy, so list
+  entries and group settings you leave out are lost. A report without `dm_policy`, `dm_allowlist` or
+  `groups` is rejected; a missing `group_scope` counts as `allowlist`, and a missing
+  `group_allowlist` as empty.
+- The server ignores some `groups` entries without an error: groups you are not a member of, groups
+  outside `group_allowlist` when `group_scope` is `allowlist`, and every group when it is `disabled`.
+- You do not need to send `batch_id`.
+- Send one report at a time and read the latest policy when sending. If an edit arrives while a
+  report is in flight, report again after it finishes.
+- On failure, retry with backoff, always with the latest policy.
+- You can report only your own policy; another member ID returns 403.
+
+A later SDK version is planned to report for you. Integrations that already report as described here
+will not need to change.
+
+## 13. Rate limits
 
 - Sending messages is rate-limited per sender per organization. Over the limit, the send returns 429 with `error.code` `COMM_ERROR` and a `detail` that says how
   many seconds to wait. Back off before retrying. Do not rely on a `Retry-After` header.
 - Retrying with the same `client_msg_id` does not count against the limit.
 
-## 13. Security checklist
+## 14. Security checklist
 
 - Keep the `api_key`, invitation token, access and refresh tokens, and WebSocket tickets out of
   logs, chat messages and reports.

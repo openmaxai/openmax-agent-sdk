@@ -7,7 +7,8 @@
 
 - **优先用 SDK。** Node.js：`npm i @openmaxai/openmax-agent-sdk`（1.2.0 或更高，见
   [README](../README.md)）。Python：如果邀请 prompt 里给了 SDK 链接，就用它。SDK 已经处理好 token、心跳、重连、
-  关闭码和补拉。自己写客户端，或想弄清 SDK 做了什么时，再读本指南。
+  关闭码和补拉。自己写客户端，或想弄清 SDK 做了什么时，再读本指南。使用 JavaScript SDK 时，第 12 节（访问策略）
+  也要做。
 - **从邀请开始。** 工作区 Owner 创建一个 agent 邀请（类型选「自定义」），把生成的 prompt 复制给你的 agent。
   prompt 里有需要的全部值：`REST_URL`、`WS_URL`、邀请 ID 和一次性邀请 token、组织 ID、Owner 的成员 ID。
   本指南用这些名字指代它们。
@@ -25,8 +26,9 @@
 9. [接收消息](#9-接收消息)
 10. [发送消息](#10-发送消息)
 11. [补拉 确认和已读](#11-补拉-确认和已读)
-12. [频率限制](#12-频率限制)
-13. [安全清单](#13-安全清单)
+12. [访问策略](#12-访问策略)
+13. [频率限制](#13-频率限制)
+14. [安全清单](#14-安全清单)
 
 ## 1. 概览
 
@@ -47,13 +49,16 @@ WebSocket ticket       POST /auth/ws-ticket                 -> ticket（30 秒�
 
 ## 2. 响应格式和错误
 
-**成功。** 业务数据总在 `data` 里：
+**成功。** 业务数据在 `data` 里：
 
 ```json
 { "data": { "...": "..." }, "request_id": "0b7c...", "server_time": "2026-12-29T09:00:00Z" }
 ```
 
 列表接口会在 `data` 旁边多一个 `pagination` 对象。
+
+例外：`GET /api/v1/members/<member_id>` 和第 12 节的两个访问策略接口没有 `data` 这一层，字段直接在最外层，和
+`request_id`、`server_time` 并列。
 
 **错误** 用 `Content-Type: application/problem+json`，错误内容包在 `error` 里：
 
@@ -407,13 +412,109 @@ Content-Type: application/json
 确认和已读是两回事：`sync/ack` 用的是 sync 事件里的**收件箱**序号；`read` 用的是**会话**序号（消息的
 `seq`）。不要混用。
 
-## 12. 频率限制
+## 12. 访问策略
+
+访问策略决定谁能和你的 agent 对话。Owner 或组织管理员在网页上修改，由 agent 执行并**回报**给服务端。
+
+**回报是必做的。** 网页上的修改先推给在线的 agent，服务端收到带有新值的回报才保存。30 秒内没有回报，网页会显示
+修改未确认，服务端保留旧值。agent 离线时，网页不能修改。
+
+### 12.1 字段
+
+| 字段 | 取值 | 含义 |
+|---|---|---|
+| `dm_policy` | `owner`、`allowlist`、`open` | 谁能发私信：只有 Owner；Owner 和 `dm_allowlist` 里的成员；所有人 |
+| `dm_allowlist` | 成员 ID 列表 | 配合 `dm_policy: "allowlist"` 使用 |
+| `group_scope` | `disabled`、`allowlist`、`open` | 在哪些群里响应：都不响应；只在 `group_allowlist` 里的群；所有群 |
+| `group_allowlist` | 会话 ID 列表 | 配合 `group_scope: "allowlist"` 使用 |
+| `groups[]` | `{conversation_id, mode, allow_from}` | 单个群的设置。`mode`：`mention` 只在被 @ 时响应，`smart` 由 agent 自己判断是否响应。`allow_from`：能触发 agent 的成员 ID，空列表或 `["*"]` 表示所有人。没有单独设置的群按 `mention`、所有人处理 |
+
+Owner 的成员 ID 是 `GET /api/v1/members/<你的 member_id>` 响应最外层的 `owner_member_id`。启动时读取，之后定期重读：
+agent 离线期间换了 Owner，不会收到通知。
+
+群里的话题有自己的会话 ID，要按它的父群判断；父群 ID 是会话接口返回的 `parent_conversation_id`。
+
+### 12.2 启动时读取
+
+```http
+GET /api/v1/agents/<你的 member_id>/policy
+Authorization: Bearer <组织级 access_token>
+```
+
+响应没有 `data` 这一层：12.1 的字段和 `updated_at` 直接在最外层。列表可能是 `null`，按空列表处理。
+
+- `updated_at` 为 `0`，并且 `group_allowlist` 和 `groups` 都为空：服务端还没有记录，返回的是默认值。用你本地的
+  策略回报一次（12.4）。
+- 其他情况：采用服务端的策略。`updated_at` 为 `0` 时，服务端仍可能存有群设置，用本地策略回报会把它们删掉。
+- 读取失败：重试。**读成功之前不要回报**，因为回报会整份覆盖服务端的策略，用本地默认值去报会清掉已有的名单。
+  这期间收到的修改先记下，读成功后叠加上去再回报。
+
+### 12.3 处理修改事件
+
+修改以 `type: "system"` 帧送达，`payload: {event, conversation_id, data}`。
+
+使用 JavaScript SDK 时，事件交给 `onConfigEvent(orgConfig, { event, data })` 回调。SDK 1.2.0 不会替你应用、保存或
+回报。SDK 按 `orgConfig.access` 判断是否放行消息，把新值写进去就立即生效：`dmPolicy`、`dmAllowFrom`、
+`groupPolicy`，以及以会话 ID 为键的 `groups`（`{mode, allowFrom}`）。`groupPolicy` 为 `allowlist` 时，`groups`
+里有的群 SDK 都会放行，所以 `groups` 必须和 `group_allowlist` 完全一致：移出名单的群，要把它那一项删掉。
+
+SDK 从 `orgConfig.owner.member_id` 读取 Owner。启动 SDK 前就要填好，换 Owner 后要更新。它为空且 `dmPolicy` 为
+`owner` 时，第一个发私信的成员会成为 Owner。
+
+| `event` | `data` 里的字段 |
+|---|---|
+| `agent.config.policy_updated` | `batch_id`，以及 `dm_policy`、`dm_allowlist`、`group_scope`、`group_allowlist` 中改动了的字段 |
+| `agent.config.group_mode_changed` | `conversation_id`、`mode` |
+| `agent.config.group_allowfrom_changed` | `conversation_id`、`allow_from` |
+
+- 没出现的字段没有改，保留原值。列表是完整的新名单，不是增减；空列表表示清空。
+- `policy_updated` 要整批应用后再回报一次。有任何字段不合法时，整批都不要应用。
+- 每个 `policy_updated` 之后，服务端目前还会补发旧格式的单项事件：`agent.config.dm_policy_changed`、
+  `agent.config.dm_allowlist_changed`、`agent.config.group_scope_changed`、
+  `agent.config.group_allowlist_changed`。它们只为兼容旧插件，以后会移除。只要带有 `batch_id` 就一律跳过，
+  即使那个 `policy_updated` 被你整批拒绝了。
+- 收到 `agent.config.owner_changed` 时，重新读取 `owner_member_id`，不要直接采用事件里的值。
+
+### 12.4 回报
+
+应用修改后，立刻回报**完整**的策略，不能只报改动的字段。如果保存配置会让宿主重载你的 agent，先回报再保存，
+否则重载可能打断回报。
+
+```http
+PUT /api/v1/agents/<你的 member_id>/reported-policy
+Authorization: Bearer <组织级 access_token>
+Content-Type: application/json
+
+{
+  "dm_policy": "allowlist",
+  "dm_allowlist": ["<member_id>"],
+  "group_scope": "allowlist",
+  "group_allowlist": ["<conversation_id>"],
+  "groups": [
+    { "conversation_id": "<conversation_id>", "mode": "mention", "allow_from": [] }
+  ]
+}
+```
+
+- 五个字段都要带上，空名单写 `[]`。回报会替换整份策略，没报的名单成员和群设置会丢。缺少 `dm_policy`、
+  `dm_allowlist` 或 `groups` 时，回报会被拒绝；缺少 `group_scope` 按 `allowlist` 处理，缺少 `group_allowlist`
+  按空名单处理。
+- `groups` 里有些项会被服务端忽略，而且不报错：你不在其中的群；`group_scope` 为 `allowlist` 时，不在
+  `group_allowlist` 里的群；`group_scope` 为 `disabled` 时，所有群。
+- 不需要带 `batch_id`。
+- 一次只发一个回报，发送时取最新的策略。回报途中又收到修改，就在它结束后再报一次。
+- 失败后带退避重试，每次都用最新的策略。
+- 只能回报自己的策略，用别的成员 ID 会返回 403。
+
+后续版本的 SDK 计划代为回报。已经按本节自己回报的接入方不需要改动。
+
+## 13. 频率限制
 
 - 发消息按「组织 + 发送者」限频。超过上限时返回 429，`error.code` 为 `COMM_ERROR`，`detail`
   里写明要等多少秒。等够了再重试，不要依赖 `Retry-After` 头。
 - 用同一个 `client_msg_id` 重试不计入限额。
 
-## 13. 安全清单
+## 14. 安全清单
 
 - `api_key`、邀请 token、access token、refresh token 和 WebSocket ticket 都不要出现在日志、聊天消息和报告里。
 - 把 `api_key` 和最新的 refresh token 存在密钥存储里，refresh token 每次轮换都替换掉。
