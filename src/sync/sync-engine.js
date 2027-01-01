@@ -26,6 +26,7 @@
  *     `syncMissedEvents` and its `onAck` to `ackSync`, mirroring startOrgWs.
  */
 
+import { setImmediate as yieldTurn } from 'node:timers/promises';
 import { consoleLogger } from '../providers.js';
 
 // Cap a single catch-up sweep to avoid pulling an unbounded backlog after a
@@ -38,7 +39,7 @@ export class SyncEngine {
   /**
    * @param {object} deps
    * @param {import('../transport/http.js').CwsHttpClient} deps.http  cws-core client
-   * @param {(ev: {id:string, conversation_id:string, seq:number, _via:'sync'}) => Promise<void>} deps.onMessage
+   * @param {(ev: {id:string, conversation_id:string, seq:number, _via:'sync'}) => Promise<void | {held: Promise<void>}>} deps.onMessage
    *        handler fed each recovered event (protocol-only; assembly is the caller's).
    * @param {(orgId: string, partial: object) => void} [deps.saveSession]  persist the cursor
    *        (default no-op; the caller may instead read the mutated sessionRef).
@@ -89,57 +90,91 @@ export class SyncEngine {
    *        min(sessionRef.sync_seq, floorSeq) so a hole BELOW the persisted
    *        cursor is re-pulled (issue #5). Omitted/null on the reconnect
    *        catch-up path → sweeps from the cursor exactly as before.
+   * @param {AbortSignal} [initialSignal]  first catch-up from the current cursor. Returns true
+   *        only after draining the backlog for this connection.
+   * @param {{allowZero?:boolean, signal?:AbortSignal}} [options]
+   * @returns {Promise<true | {held: Promise<void>[], startSeq: number} | undefined>}
    */
-  async syncMissedEvents(orgConfig, sessionRef, floorSeq = null) {
-    if (!sessionRef.sync_seq) return; // first-ever connect → nothing to catch up
+  async syncMissedEvents(orgConfig, sessionRef, floorSeq = null, initialSignal, {
+    allowZero = false,
+    signal = initialSignal,
+  } = {}) {
+    if (!initialSignal && !allowZero && !sessionRef.sync_seq) return;
     if (this._inFlight.has(orgConfig.org_id)) {
       this._log(`[${orgConfig.org_id}] sync already in flight, skipping`);
       return;
     }
     this._inFlight.add(orgConfig.org_id);
+    const cursorSeq = sessionRef.sync_seq;
+    const held = [];
+    let holdLimit = Infinity;
+    // #5: floor the sweep at the ledger's durable acked_seq when provided. The
+    // sync cursor can legitimately run AHEAD of the delivery watermark (a live
+    // delivery advanced the cursor via a concurrent sweep, then FAILED, so the
+    // ledger never recorded that seq). Sweeping from min(cursor, ack) re-pulls
+    // that hole; replays at/under the cursor are rejected by ledger.has(), so
+    // the lower floor never double-delivers.
+    const startSeq = (typeof floorSeq === 'number' && floorSeq >= 0)
+      ? Math.min(cursorSeq, floorSeq)
+      : cursorSeq;
     try {
-      const cursorSeq = sessionRef.sync_seq;
-      // #5: floor the sweep at the ledger's durable acked_seq when provided. The
-      // sync cursor can legitimately run AHEAD of the delivery watermark (a live
-      // delivery advanced the cursor via a concurrent sweep, then FAILED, so the
-      // ledger never recorded that seq). Sweeping from min(cursor, ack) re-pulls
-      // that hole; replays at/under the cursor are rejected by ledger.has(), so
-      // the lower floor never double-delivers.
-      const startSeq = (typeof floorSeq === 'number' && floorSeq >= 0)
-        ? Math.min(cursorSeq, floorSeq)
-        : cursorSeq;
       let sinceSeq = startSeq;
       let totalSynced = 0;
       let hasMore = true;
 
-      while (hasMore && totalSynced < this.maxEvents) {
+      let batchSize = 0;
+      while (hasMore && (initialSignal || totalSynced < this.maxEvents)) {
+        if (signal?.aborted) return;
         const res = await this.http.postForOrg(orgConfig.org_id, this._p('/sync'), {
           since_seq: sinceSeq,
           device_id: this.deviceId,
           limit: this.pageSize,
         });
+        if (signal?.aborted) return;
         const events = Array.isArray(res?.events) ? res.events : [];
         hasMore = res?.has_more === true;
-        if (events.length === 0) break;
+        if (events.length === 0 && !(initialSignal && hasMore)) break;
+        const pageStart = sinceSeq;
 
         for (const ev of events) {
           if (!ev?.message_id || !ev.conversation_id) continue;
-          await this.onMessage({
+          const result = await this.onMessage({
             id: String(ev.message_id),
             conversation_id: ev.conversation_id,
             seq: ev.seq,
             _via: 'sync',
-          });
+          }, Boolean(initialSignal));
+          if (signal?.aborted) return;
+          if (result?.held) {
+            held.push(result.held);
+            const beforeMessage = typeof ev.seq === 'number' ? ev.seq - 1 : sinceSeq;
+            holdLimit = Math.min(holdLimit, beforeMessage);
+          }
           if (typeof ev.seq === 'number' && ev.seq > sinceSeq) sinceSeq = ev.seq;
         }
         totalSynced += events.length;
+        if (initialSignal) {
+          if (hasMore && sinceSeq === pageStart) throw new Error('initial sync did not advance');
+          batchSize += events.length;
+          if (hasMore && batchSize >= this.maxEvents) {
+            if (held.length) break;
+            await yieldTurn();
+            batchSize = 0;
+          }
+        }
       }
 
       // Persist the sync cursor (inbox seq) so the next reconnect resumes here.
       // Never rewind: a lower gap-sync floor must not move the durable cursor
       // backwards (seqs above the floor stay consumed — deduped on any replay).
-      const newCursor = Math.max(cursorSeq, sinceSeq);
-      if (newCursor > cursorSeq) {
+      if (!initialSignal && hasMore && totalSynced >= this.maxEvents && held.length) {
+        this._warn(`[${orgConfig.org_id}] sync reached the sweep limit while a message was in progress, releasing the cursor`);
+        held.length = 0;
+        holdLimit = Infinity;
+      }
+      const ackSeq = Math.min(sinceSeq, holdLimit);
+      const newCursor = Math.max(initialSignal ? sessionRef.sync_seq : cursorSeq, ackSeq);
+      if (newCursor > (initialSignal ? sessionRef.sync_seq : cursorSeq)) {
         sessionRef.sync_seq = newCursor;
         this.saveSession(orgConfig.org_id, { sync_seq: newCursor });
       }
@@ -149,12 +184,16 @@ export class SyncEngine {
           (hasMore && totalSynced >= this.maxEvents ? ` (hit per-sweep cap, more on next reconnect)` : ''));
       }
       // Ack the highest processed seq to cws-comm (best-effort).
-      if (sinceSeq > 0) await this.ackSync(orgConfig, sinceSeq);
+      if (ackSeq > 0) await this.ackSync(orgConfig, ackSeq);
+      if (signal?.aborted) return;
+      if (initialSignal && !held.length) return true;
     } catch (err) {
-      this._warn(`[${orgConfig.org_id}] sync failed: ${err.message} — will retry on next reconnect`);
+      if (signal?.aborted) return;
+      this._warn(`[${orgConfig.org_id}] sync failed: ${err.message}${initialSignal ? "" : " — will retry on next reconnect"}`);
     } finally {
       this._inFlight.delete(orgConfig.org_id);
     }
+    if (held.length) return { held, startSeq };
   }
 
   /**

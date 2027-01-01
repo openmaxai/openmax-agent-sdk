@@ -86,6 +86,7 @@
  *          used by tests and manual replay).
  */
 
+import timers from 'node:timers/promises';
 import { WsClient, createDeduper } from './transport/ws.js';
 import { createInboxLedger } from './sync/inbox-ledger.js';
 import { SyncEngine } from './sync/sync-engine.js';
@@ -262,11 +263,12 @@ export class CwsAgentBridge {
   // ── protocol read helpers (thin http wrappers, cached; port of comm-bridge) ──
   #ap(p) { return this.http.apiPath(p); }
 
-  async #fetchMessageDetail(orgId, conversationId, messageId) {
+  async #fetchMessageDetail(orgId, conversationId, messageId, initial) {
     try {
       return await this.http.getForOrg(orgId, this.#ap(`/conversations/${conversationId}/messages/${messageId}`));
     } catch (e) {
       this.#warn(`fetchMessageDetail conv=${conversationId} msg=${messageId} failed: ${e.message}`);
+      if (initial && e.status !== 404 && e.status !== 403) throw e;
       return null;
     }
   }
@@ -333,9 +335,10 @@ export class CwsAgentBridge {
   // the adapter. This method stops at: dedupe → detail → hoist → ledger.record →
   // conversation → decideInbound → deliver (or reject-notice on a drop).
   #makeOrgMessageHandler(orgConfig, sessionRef, ledger) {
-    return async (payload) => {
+    const processing = this.providers.storage.durable === true ? new Map() : null;
+    return async (payload, initial = false) => {
       const notification = payload?.payload || payload;
-      const notifId = notification?.id;
+      const notifId = processing ? idStr(notification?.id) : notification?.id;
       const notifConv = notification?.conversation_id;
       const notifSender = notification?.sender_id;
       this.#log(`[ws] [${orgConfig.org_id}] message frame: id=${notifId || '<missing>'} conv=${notifConv || '<missing>'} sender=${notifSender || '?'}`);
@@ -356,6 +359,8 @@ export class CwsAgentBridge {
       // false ⇒ already committed OR an in-flight concurrent duplicate → do NOT
       // deliver again.
       if (!this.#dedupeReserve(notifId)) {
+        const held = notification._via === 'sync' && processing?.get(notifId);
+        if (held) return { held };
         this.#log(`[ws] [${orgConfig.org_id}] msg=${notifId} duplicate (committed or in-flight), skipping`);
         return;
       }
@@ -364,9 +369,16 @@ export class CwsAgentBridge {
       // committed on a terminal success/reject, released otherwise. `committed`
       // tracks which; the finally releases any still-unresolved claim.
       let committed = false;
+      let settle;
+      if (processing) {
+        processing.set(notifId, new Promise((resolve) => { settle = resolve; }));
+      }
       try {
         // (2) fetch full message detail and merge over the notification frame.
-        const detail = await this.#fetchMessageDetail(orgConfig.org_id, notification.conversation_id, notification.id);
+        const detail = await this.#fetchMessageDetail(
+          orgConfig.org_id, notification.conversation_id, notification.id,
+          initial || (processing && notification._via !== 'sync'),
+        );
         const msg = { ...notification, ...(detail || {}) };
 
         // (3) inbox-seq ledger. Source priority: sync-frame notification.seq,
@@ -389,6 +401,11 @@ export class CwsAgentBridge {
           if (ledger && inboxSeq != null) ledger.record(inboxSeq);
           committed = true;
         };
+
+        if (initial && detail === null) {
+          commitConsumed();
+          return;
+        }
 
         // (4) hoist scalar fields the sync-catch-up envelope nests under `message`
         // so downstream consumers see a uniform shape regardless of arrival path.
@@ -478,6 +495,10 @@ export class CwsAgentBridge {
         // or an unexpected throw) frees the in-flight reservation so a later
         // /sync replay can re-reserve and retry (exactly-once, not at-most-once).
         if (!committed) this.#dedupeRelease(notifId);
+        if (processing) {
+          processing.delete(notifId);
+          settle();
+        }
       }
     };
   }
@@ -647,13 +668,92 @@ export class CwsAgentBridge {
     }
     const syncSeq = session.sync_seq ?? session.last_seq ?? 0;
     const sessionRef = { sync_seq: syncSeq };
+    const inboxStarted = session.inbox_started === true;
+    let initialSyncPending = false;
+    let initialSync;
+    let connection;
+    let ordinarySync;
+    const durable = this.providers.storage.durable === true;
+
+    const cancelCatchUp = () => {
+      connection?.controller.abort();
+      connection = undefined;
+    };
+
+    const catchUp = async (floorSeq, reconnect = false) => {
+      if (initialSyncPending) return;
+      if (!durable) {
+        await sync.syncMissedEvents(orgConfig, sessionRef, floorSeq);
+        return;
+      }
+
+      const current = connection;
+      if (!current) return;
+      const { signal } = current.controller;
+      if (ordinarySync) {
+        if (!reconnect) return;
+        await ordinarySync;
+        if (signal.aborted) return;
+      }
+      const sweep = (floor) => sync.syncMissedEvents(orgConfig, sessionRef, floor, undefined, {
+        allowZero: inboxStarted,
+        signal,
+      });
+      const work = sweep(floorSeq);
+      ordinarySync = work;
+      const result = await work;
+      if (ordinarySync === work) ordinarySync = undefined;
+      if (!result || signal.aborted) return;
+
+      // Several gap checks can observe the same reservation. Schedule one
+      // follow-up for it, even when its handler settles during the sweep.
+      const waiting = result.held.filter((held) => !current.waiting.has(held));
+      if (!waiting.length) return;
+      for (const held of waiting) current.waiting.add(held);
+      await Promise.all(waiting);
+      while (ordinarySync && !signal.aborted) await ordinarySync;
+      for (const held of waiting) current.waiting.delete(held);
+      if (signal.aborted) return;
+      const followUp = sweep(result.startSeq);
+      ordinarySync = followUp;
+      await followUp;
+      if (ordinarySync === followUp) ordinarySync = undefined;
+    };
+    const catchUpNewInbox = async (signal) => {
+      let retryDelay = 1000;
+      while (!signal.aborted) {
+        const result = await sync.syncMissedEvents(orgConfig, sessionRef, null, signal);
+        if (result === true) {
+          initialSyncPending = false;
+          return;
+        }
+        if (result?.held) {
+          await new Promise((resolve) => {
+            if (signal.aborted) return resolve();
+            signal.addEventListener('abort', resolve, { once: true });
+            Promise.all(result.held).then(() => {
+              signal.removeEventListener('abort', resolve);
+              resolve();
+            });
+          });
+        }
+        if (signal.aborted) return;
+        try {
+          await timers.setTimeout(retryDelay, undefined, { signal, ref: false });
+        } catch (error) {
+          if (error.name === 'AbortError') return;
+          throw error;
+        }
+        retryDelay = Math.min(retryDelay * 2, 30_000);
+      }
+    };
     if (sessionRef.sync_seq) this.#log(`[${orgId}] warm-restart: sync_seq=${sessionRef.sync_seq}`);
 
     // SyncEngine — one per org, its onMessage bound to THIS org's pipeline so
     // /sync catch-up events flow through the same dedupe→policy→deliver path.
     const sync = new SyncEngine({
       http: this.http,
-      onMessage: (ev) => handleIncomingMessage(ev),
+      onMessage: (ev, initial) => handleIncomingMessage(ev, initial),
       saveSession: (s, partial) => { try { this.callbacks.saveSession?.(s, partial); } catch {} },
       logger: this.logger,
       deviceId: this.wsOpts.deviceId,
@@ -677,7 +777,9 @@ export class CwsAgentBridge {
       // failed, so the ledger never recorded that seq). The old handler discarded
       // the arg and swept only from sessionRef.sync_seq — which can be ahead of
       // the durable ack, leaving that hole unrecoverable.
-      onGapSync: (ackedSeq) => { sync.syncMissedEvents(orgConfig, sessionRef, ackedSeq); },
+      onGapSync: (ackedSeq) => {
+        void catchUp(ackedSeq);
+      },
     });
     await ledger.load();
     if (syncSeq > 0) ledger.setAckedSeq(syncSeq);
@@ -740,22 +842,41 @@ export class CwsAgentBridge {
         error: (...a) => this.logger.error?.(...a),
       },
       onOpen: async () => {
+        cancelCatchUp();
+        const controller = new AbortController();
+        connection = { controller, waiting: new Set() };
         this.#log(`[ws] org=${orgId} open`);
         // Online self-report (onboarding trigger); best-effort, retried on
         // reconnect. Fired here, matching comm-bridge onOpen order.
         this._reportAgentOnline(orgConfig).catch(e =>
           this.#warn(`[${orgId}] online-report failed: ${e.message} — will retry on next reconnect`));
-        if (!sessionRef.sync_seq) {
+        if (inboxStarted && (!sessionRef.sync_seq || initialSyncPending)) {
+          initialSyncPending = true;
+          const previousSync = initialSync;
+          const work = (async () => {
+            await previousSync;
+            await ordinarySync;
+            if (controller.signal.aborted) return;
+            await catchUpNewInbox(controller.signal);
+          })();
+          initialSync = work;
+          try {
+            await work;
+          } finally {
+            if (initialSync === work) initialSync = undefined;
+          }
+        } else if (!sessionRef.sync_seq) {
           // First-ever connect: seek to inbox end, seed the ledger.
           await sync.initSyncSeq(orgConfig, sessionRef);
           if (sessionRef.sync_seq) ledger.setAckedSeq(sessionRef.sync_seq);
         } else {
           // Reconnect: catch up events missed across the disconnect.
-          sync.syncMissedEvents(orgConfig, sessionRef);
+          void catchUp(null, true);
         }
       },
       onMessage: onFrame,
       onClose: (code, reason, willReconnect) => {
+        cancelCatchUp();
         this.#log(`[${orgId}] closed code=${code} reason="${reason || ''}" reconnect=${willReconnect}`);
         if (code === 4003) {
           // Session expired: drop cached JWT/ticket; keep sync_seq for catch-up.
@@ -764,6 +885,7 @@ export class CwsAgentBridge {
         }
       },
       onFatal: (code, reason) => {
+        cancelCatchUp();
         this.logger.error?.(`[${orgId}] FATAL close code=${code} reason="${reason || ''}" — stopping this org`);
         this._liveOrgCount -= 1;
         this.callbacks.onOrgTerminated?.(orgConfig, code, reason);
@@ -774,7 +896,7 @@ export class CwsAgentBridge {
       },
     });
 
-    this._orgs.set(orgId, { orgConfig, sessionRef, ledger, sync, ws, onFrame, handleIncomingMessage });
+    this._orgs.set(orgId, { orgConfig, sessionRef, ledger, sync, ws, onFrame, handleIncomingMessage, cancelCatchUp });
     this._liveOrgCount += 1;
     ws.start();
     this.#log(`[${orgId}] started`);
@@ -862,6 +984,7 @@ export class CwsAgentBridge {
     this._timers = [];
     const flushes = [];
     for (const [orgId, rec] of this._orgs) {
+      rec.cancelCatchUp();
       try { rec.ws.stop(); } catch {}
       // #4: flush the session sync cursor from the ledger's durable watermark
       // before shutdown, so a restart resumes from the last genuinely-consumed

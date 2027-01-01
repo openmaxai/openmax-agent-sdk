@@ -1,6 +1,12 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
+import { spawnSync } from 'node:child_process';
+import { writeFileSync } from 'node:fs';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import WebSocket from 'ws';
 import { CwsAgentBridge } from './orchestrator.js';
 import { CwsHttpClient } from './transport/http.js';
@@ -89,7 +95,7 @@ function makeHttp(routes) {
   return { http, fetch };
 }
 
-function makeBridge({ http, orgConfigs, inbound, callbacks = {}, reporters = {}, ws = {}, storage }) {
+function makeBridge({ http, orgConfigs, inbound, callbacks = {}, reporters = {}, ws = {}, storage, logger = quietLogger }) {
   const sockets = [];
   const bridge = new CwsAgentBridge({
     http,
@@ -100,7 +106,7 @@ function makeBridge({ http, orgConfigs, inbound, callbacks = {}, reporters = {},
       ...ws,
     },
     orgConfigs,
-    providers: { inbound, logger: quietLogger, ...(storage ? { storage } : {}) },
+    providers: { inbound, logger, ...(storage ? { storage } : {}) },
     // syncSelf reports ready immediately so the self-name hydration barrier
     // resolves on the first attempt (no retry backoff) in tests.
     callbacks: { syncSelf: async () => ({ nameReady: true }), ...callbacks },
@@ -866,4 +872,962 @@ test('send() omits mentions when none are given', async () => {
   await bridge.send('c7', 'plain', { orgId: 'org1' });
   const call = fetch.calls.find(c => c.method === 'POST' && /\/conversations\/c7\/messages$/.test(c.url));
   assert.ok(!('mentions' in JSON.parse(call.opts.body)));
+});
+
+function inboxScenario({ session = {}, events = [], deliver, storage, lookup, logger, sync, numericIds = storage?.durable === true, org = baseOrg() } = {}) {
+  const requests = [];
+  const acks = [];
+  const delivered = [];
+  const { http } = makeHttp([
+    { match: (url) => /\/conversations\/c1$/.test(url), data: { id: 'c1', type: 'dm' } },
+    { match: (url) => /\/conversations\/c2$/.test(url), data: { id: 'c2', type: 'dm' } },
+  ]);
+  const get = http.getForOrg.bind(http);
+  http.getForOrg = async (org, path) => {
+    const match = (numericIds ? /\/messages\/(\d+)$/ : /\/messages\/m(\d+)$/).exec(path);
+    if (!match) return get(org, path);
+    const seq = Number(match[1]);
+    await lookup?.(seq);
+    return {
+      id: numericIds ? seq : 'm' + seq, sender_id: 'u1', inbox_seq: seq, seq, type: 'text',
+      content: { content_type: 'text', body: { text: 'hello' } },
+    };
+  };
+  const post = http.postForOrg.bind(http);
+  http.postForOrg = async (org, path, body) => {
+    if (path.endsWith('/sync/ack')) acks.push(body.seq);
+    if (!path.endsWith('/sync')) return post(org, path, body);
+    requests.push(body.since_seq);
+    await sync?.(body.since_seq);
+    const available = events.filter((event) => event.seq > body.since_seq);
+    return { events: available.slice(0, body.limit), has_more: available.length > body.limit };
+  };
+  return {
+    ...makeBridge({
+      http, orgConfigs: [org], storage, logger,
+      callbacks: {
+        loadSession: async () => session,
+        saveSession: (_org, partial) => Object.assign(session, partial),
+      },
+      inbound: { deliver: async (message) => {
+        delivered.push(message.messageId);
+        return deliver ? deliver(message) : { ok: true };
+      } },
+    }),
+    requests, delivered, acks,
+  };
+}
+
+function inboxEvents(count, numericIds = false) {
+  return Array.from({ length: count }, (_, index) => ({
+    seq: index + 1, message_id: numericIds ? index + 1 : 'm' + (index + 1), conversation_id: 'c1',
+  }));
+}
+
+async function openInbox(t, scenario) {
+  t.after(() => scenario.bridge.stop());
+  await scenario.bridge.start();
+  await flush();
+  scenario.sockets[0].emit('open');
+  await flush();
+}
+
+test('marked inbox delivers backlog in order and resumes from its saved cursor', async (t) => {
+  const session = { inbox_started: true };
+  const events = inboxEvents(3);
+  const first = inboxScenario({ session, events: events.slice(0, 2) });
+  await openInbox(t, first);
+  assert.deepEqual(first.delivered, ['m1', 'm2']);
+  assert.equal(session.sync_seq, 2);
+  await first.bridge.stop();
+  const next = inboxScenario({ session, events });
+  await openInbox(t, next);
+  assert.deepEqual(next.requests, [2]);
+  assert.deepEqual(next.delivered, ['m3']);
+});
+
+for (const count of [1, 2]) {
+  test('initial inbox retries a failed delivery with ' + count + ' pending message(s)', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    let attempts = 0;
+    const scenario = inboxScenario({
+      session: { inbox_started: true },
+      events: inboxEvents(count),
+      deliver: async (message) => ({
+        ok: message.messageId !== 'm' + count || ++attempts > 1,
+      }),
+    });
+    await openInbox(t, scenario);
+    assert.equal(attempts, 1);
+    t.mock.timers.tick(1100);
+    await flush();
+    assert.equal(attempts, 2);
+    assert.deepEqual(scenario.delivered, count === 1 ? ['m1', 'm1'] : ['m1', 'm2', 'm2']);
+  });
+}
+
+test('initial inbox continues over the ordinary 2000-event sweep limit', async (t) => {
+  const session = { inbox_started: true };
+  const scenario = inboxScenario({ session, events: inboxEvents(2001) });
+  await openInbox(t, scenario);
+  assert.equal(scenario.delivered.length, 2001);
+  assert.equal(scenario.requests.at(-1), 2000);
+  assert.equal(session.sync_seq, 2001);
+});
+
+for (const session of [{}, { sync_seq: 0 }, { inbox_started: 'true' }]) {
+  test('ordinary zero cursor seeks without replay or automatic retries ' + JSON.stringify(session), async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const scenario = inboxScenario({ session, events: inboxEvents(2), deliver: async () => ({ ok: false }) });
+    await openInbox(t, scenario);
+    assert.deepEqual(scenario.requests, [0]);
+    assert.deepEqual(scenario.delivered, []);
+    scenario.bridge.injectFrame('org1', msgFrame({ id: 'm3' }));
+    await flush();
+    t.mock.timers.tick(1100);
+    await flush();
+    assert.deepEqual(scenario.delivered, ['m3']);
+    assert.deepEqual(scenario.requests, [0]);
+  });
+}
+
+for (const action of ['stop', 'disconnect']) {
+  test(action + ' cancels initial inbox retry after delivery failure', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const scenario = inboxScenario({
+      session: { inbox_started: true },
+      events: inboxEvents(1),
+      deliver: async () => ({ ok: false }),
+    });
+    await openInbox(t, scenario);
+    assert.deepEqual(scenario.delivered, ['m1']);
+    if (action === 'stop') {
+      await scenario.bridge.stop();
+    } else {
+      scenario.sockets[0].emit('close', 1006, Buffer.alloc(0));
+    }
+    t.mock.timers.tick(1100);
+    await flush();
+    assert.deepEqual(scenario.requests, [0]);
+  });
+}
+
+test('marked empty inbox is fetched again on a new connection', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const events = [];
+  const scenario = inboxScenario({ session: { inbox_started: true }, events });
+  await openInbox(t, scenario);
+  assert.deepEqual(scenario.requests, [0]);
+  scenario.sockets[0].emit('close', 1006, Buffer.alloc(0));
+  events.push(...inboxEvents(1));
+  t.mock.timers.tick(1500);
+  await flush();
+  assert.equal(scenario.sockets.length, 2);
+  scenario.sockets[1].emit('open');
+  await flush();
+  assert.deepEqual(scenario.requests, [0, 0]);
+  assert.deepEqual(scenario.delivered, ['m1']);
+});
+
+
+function inboxFileStorage(directory) {
+  return {
+    async get(key) {
+      try {
+        return await readFile(join(directory, key), 'utf8');
+      } catch (error) {
+        if (error.code === 'ENOENT') return null;
+        throw error;
+      }
+    },
+    async set(key, value) { await writeFile(join(directory, key), value); },
+  };
+}
+
+test('initial inbox crash fixture', { skip: !process.env.TEST_INBOX_DIRECTORY }, async (t) => {
+  const directory = process.env.TEST_INBOX_DIRECTORY;
+  const storage = inboxFileStorage(directory);
+  let delivered;
+  const entered = new Promise((resolve) => { delivered = resolve; });
+  const complete = process.env.TEST_INBOX_COMPLETE === 'yes';
+  const scenario = inboxScenario({
+    storage,
+    session: { inbox_started: true },
+    deliver: async () => {
+      delivered();
+      return complete ? { ok: true } : new Promise(() => {});
+    },
+  });
+  await openInbox(t, scenario);
+  assert.deepEqual(scenario.requests, [0]);
+  scenario.bridge.injectFrame('org1', msgFrame());
+  await entered;
+  if (complete) {
+    const until = Date.now() + 5000;
+    while (true) {
+      const data = await storage.get('inbox-org1.json');
+      if (data && JSON.parse(data).acked_seq === 1) break;
+      assert.ok(Date.now() < until, 'completed delivery must reach the file');
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+  }
+  process.kill(process.pid, 'SIGKILL');
+});
+
+for (const complete of [false, true]) {
+  test('initial inbox restart ' + (complete ? 'deduplicates a saved delivery' : 'recovers an interrupted delivery'), async (t) => {
+    const directory = await mkdtemp(join(tmpdir(), 'inbox-restart-'));
+    const storage = inboxFileStorage(directory);
+    const child = spawnSync(process.execPath, [
+      '--test-name-pattern=^initial inbox crash fixture$',
+      fileURLToPath(import.meta.url),
+    ], {
+      env: {
+        ...process.env,
+        TEST_INBOX_DIRECTORY: directory,
+        TEST_INBOX_COMPLETE: complete ? 'yes' : 'no',
+      },
+      encoding: 'utf8',
+      timeout: 10000,
+    });
+    assert.equal(child.signal, 'SIGKILL', child.stdout + child.stderr);
+    const scenario = inboxScenario({
+      storage, session: { inbox_started: true }, events: inboxEvents(1),
+    });
+    try {
+      await openInbox(t, scenario);
+      assert.deepEqual(scenario.requests, [complete ? 1 : 0]);
+      assert.deepEqual(scenario.delivered, complete ? [] : ['m1']);
+    } finally {
+      await scenario.bridge.stop();
+      await rm(directory, { recursive: true });
+    }
+  });
+}
+
+for (const dmPolicy of ['owner', 'open']) {
+  test('first catch-up retries temporary detail failures with DM policy ' + dmPolicy, async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    let lookups = 0;
+    const session = { inbox_started: true };
+    const org = baseOrg({ owner: { member_id: 'u1' }, access: { dmPolicy } });
+    const scenario = inboxScenario({
+      session, org, events: inboxEvents(2),
+      lookup: (seq) => {
+        if (seq === 1 && ++lookups === 1) {
+          throw Object.assign(new Error('temporarily unavailable'), { status: 503 });
+        }
+      },
+      deliver: async (message) => {
+        assert.equal(message.text, 'hello');
+        return { ok: true };
+      },
+    });
+    await openInbox(t, scenario);
+    assert.deepEqual(scenario.delivered, []);
+    assert.deepEqual(scenario.acks, []);
+    assert.equal(session.sync_seq ?? 0, 0);
+    t.mock.timers.tick(1000);
+    await flush();
+    assert.deepEqual(scenario.requests, [0, 0]);
+    assert.deepEqual(scenario.delivered, ['m1', 'm2']);
+    assert.equal(session.sync_seq, 2);
+  });
+}
+
+for (const status of [403, 404]) {
+  test('first catch-up skips message detail HTTP ' + status, async (t) => {
+    const session = { inbox_started: true };
+    const scenario = inboxScenario({
+      session, events: inboxEvents(2), lookup: (seq) => {
+        if (seq === 1) throw Object.assign(new Error('unavailable'), { status });
+      },
+    });
+    await openInbox(t, scenario);
+    assert.deepEqual(scenario.requests, [0]);
+    assert.deepEqual(scenario.delivered, ['m2']);
+    assert.equal(session.sync_seq, 2);
+    assert.deepEqual(scenario.acks, [2]);
+  });
+}
+
+test('unfinished first catch-up retries after reconnect with a positive cursor', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
+  const session = { inbox_started: true };
+  let attempts = 0;
+  const scenario = inboxScenario({
+    session, events: inboxEvents(2),
+    deliver: async (message) => ({ ok: message.messageId === 'm1' || ++attempts === 3 }),
+  });
+  await openInbox(t, scenario);
+  assert.deepEqual(scenario.delivered, ['m1', 'm2']);
+  scenario.sockets[0].emit('close', 1006, Buffer.alloc(0));
+  t.mock.timers.tick(5000);
+  await flush();
+  assert.equal(session.sync_seq, 1);
+  assert.equal(attempts, 1);
+  scenario.sockets[1].emit('open');
+  await flush();
+  assert.deepEqual(scenario.requests, [0, 1]);
+  assert.equal(attempts, 2);
+  t.mock.timers.tick(1000);
+  await flush();
+  assert.deepEqual(scenario.requests, [0, 1, 1]);
+  assert.deepEqual(scenario.delivered, ['m1', 'm2', 'm2', 'm2']);
+  assert.equal(session.sync_seq, 2);
+});
+
+test('marked positive cursor after process restart only runs ordinary catch-up', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const scenario = inboxScenario({
+    session: { sync_seq: 1, inbox_started: true },
+    events: inboxEvents(2),
+    deliver: async () => ({ ok: false }),
+  });
+  await openInbox(t, scenario);
+  assert.deepEqual(scenario.delivered, ['m2']);
+  t.mock.timers.tick(30000);
+  await flush();
+  assert.deepEqual(scenario.requests, [1]);
+});
+
+test('ledger gap recovery pauses for first catch-up and resumes after it completes', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval', 'Date'], now: 1000 });
+  const session = { inbox_started: true };
+  const events = inboxEvents(2);
+  const gapChecks = [];
+  const recoveredTexts = [];
+  let detailAvailable = false;
+  let liveAttempts = 0;
+  const scenario = inboxScenario({
+    session, events,
+    logger: {
+      ...quietLogger,
+      info: (_org, line) => {
+        if (line?.includes('inbox-ledger: gap persisted')) gapChecks.push(Date.now());
+      },
+    },
+    lookup: (seq) => {
+      if (seq === 2 && !detailAvailable) {
+        throw Object.assign(new Error('temporarily unavailable'), { status: 503 });
+      }
+    },
+    deliver: async (message) => {
+      if (message.messageId === 'm2') recoveredTexts.push(message.text);
+      return { ok: message.messageId !== 'm4' || ++liveAttempts > 1 };
+    },
+  });
+  await openInbox(t, scenario);
+  assert.deepEqual(scenario.delivered, ['m1']);
+  scenario.bridge.injectFrame('org1', msgFrame({ id: 'm3' }));
+  await flush();
+  assert.deepEqual(scenario.delivered, ['m1', 'm3']);
+
+  // Let the ledger observe and age the gap while the first sweep backs off.
+  for (let elapsed = 0; elapsed < 15_000; elapsed += 1000) {
+    t.mock.timers.tick(1000);
+    await flush();
+  }
+  const requestsBeforeGapCheck = scenario.requests.length;
+  t.mock.timers.tick(5000);
+  await flush();
+  assert.equal(gapChecks.length, 1);
+  assert.equal(scenario.requests.length, requestsBeforeGapCheck);
+  assert.deepEqual(recoveredTexts, []);
+  assert.equal(session.sync_seq, 1);
+
+  detailAvailable = true;
+  t.mock.timers.tick(11_000);
+  await flush();
+  assert.deepEqual(recoveredTexts, ['hello']);
+
+  // Let the ledger clear the resolved gap before introducing another one.
+  t.mock.timers.tick(4000);
+  await flush();
+  assert.equal(session.sync_seq, 3);
+  const checksBeforeSecondGap = gapChecks.length;
+
+  events.push(...inboxEvents(5).slice(3));
+  scenario.bridge.injectFrame('org1', msgFrame({ id: 'm4' }));
+  await flush();
+  scenario.bridge.injectFrame('org1', msgFrame({ id: 'm5' }));
+  await flush();
+  assert.deepEqual(scenario.delivered, ['m1', 'm3', 'm2', 'm4', 'm5']);
+  assert.equal(liveAttempts, 1);
+  for (let elapsed = 0; elapsed < 20_000; elapsed += 5000) {
+    t.mock.timers.tick(5000);
+    await flush();
+  }
+  assert.equal(gapChecks.length, checksBeforeSecondGap + 1);
+  assert.deepEqual(scenario.delivered, ['m1', 'm3', 'm2', 'm4', 'm5', 'm4']);
+  assert.equal(scenario.requests.at(-1), 3);
+  assert.equal(session.sync_seq, 5);
+});
+
+function deferredInboxDelivery() {
+  let resolve;
+  const promise = new Promise((finish) => { resolve = finish; });
+  return { promise, resolve };
+}
+
+function heldInboxStorage(storage = memoryStorage()) {
+  return { ...storage, durable: true };
+}
+
+async function holdClock(t, milliseconds) {
+  for (let elapsed = 0; elapsed < milliseconds; elapsed += 1000) {
+    t.mock.timers.tick(Math.min(1000, milliseconds - elapsed));
+    await flush();
+  }
+}
+
+function enableHoldClock(t) {
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval', 'Date'], now: 1000 });
+}
+
+async function reopenHeldInbox(t, scenario) {
+  scenario.sockets.at(-1).emit('close', 1006, Buffer.alloc(0));
+  await holdClock(t, 1000);
+  scenario.sockets.at(-1).emit('open');
+  await flush();
+}
+
+function assertHeldPosition(scenario, session, before) {
+  assert.ok((session.sync_seq ?? 0) <= before, 'saved cursor crossed a pending message');
+  assert.ok(scenario.acks.every((seq) => seq <= before), 'ack crossed a pending message');
+}
+
+async function prepareHeldInbox(t, {
+  marked, storage = heldInboxStorage(), count = 2, deliver, gapOnly = false,
+} = {}) {
+  const session = marked ? { inbox_started: true } : { sync_seq: 1 };
+  const events = inboxEvents(count + 1, true);
+  events[2].conversation_id = 'c2';
+  const pending = deferredInboxDelivery();
+  const later = deferredInboxDelivery();
+  let attempts = 0;
+  const scenario = inboxScenario({
+    storage, session, events: [],
+    deliver: async (message) => {
+      if (message.messageId === '2' && ++attempts === 1) return pending.promise;
+      return deliver ? deliver(message, attempts, later) : { ok: true };
+    },
+  });
+  // Attach the inbox after the first socket opens to model events during
+  // disconnection. For the marked case the initial cursor stays at zero.
+  scenario.bridge.http.postForOrg = makeHeldInboxPost(scenario, events, marked ? 0 : 1);
+  await openInbox(t, scenario);
+  scenario.bridge.injectFrame('org1', msgFrame({ id: 2 }));
+  await flush();
+  assert.deepEqual(scenario.delivered, ['2']);
+  scenario.inbox.available = true;
+  if (!gapOnly) {
+    await reopenHeldInbox(t, scenario);
+    assert.ok(scenario.requests.length >= 2, 'reconnect must reach /sync');
+  }
+  return { scenario, session, pending, later, storage };
+}
+
+function makeHeldInboxPost(scenario, events, initialAck = 0) {
+  const post = scenario.bridge.http.postForOrg.bind(scenario.bridge.http);
+  let deliveredSeq = initialAck;
+  scenario.inbox = { available: false };
+  return async (org, path, body) => {
+    if (path.endsWith('/sync/ack')) deliveredSeq = Math.max(deliveredSeq, body.seq);
+    if (!path.endsWith('/sync') || !scenario.inbox.available) return post(org, path, body);
+    scenario.requests.push(body.since_seq);
+    const unread = events.filter((event) => event.seq > Math.max(deliveredSeq, body.since_seq));
+    return { events: unread.slice(0, body.limit), has_more: unread.length > body.limit };
+  };
+}
+
+for (const marked of [false, true]) {
+  const mode = marked ? 'marked first catch-up' : 'ordinary catch-up';
+  test(mode + ' holds the cursor through stop and replays only the interrupted message on restart', async (t) => {
+    enableHoldClock(t);
+    const { scenario, session, storage } = await prepareHeldInbox(t, { marked });
+    assert.deepEqual(scenario.delivered, marked ? ['2', '1', '3'] : ['2', '3']);
+    await holdClock(t, 5000);
+    assertHeldPosition(scenario, session, 1);
+    await scenario.bridge.stop();
+    assertHeldPosition(scenario, session, 1);
+    const restarted = inboxScenario({ session, storage, events: inboxEvents(3, true) });
+    await openInbox(t, restarted);
+    assert.deepEqual(restarted.delivered, ['2']);
+  });
+
+  for (const ok of [false, true]) {
+    test(mode + (ok ? ' advances once after the original handler succeeds' : ' replays after handler failure without reconnect'), async (t) => {
+      enableHoldClock(t);
+      const { scenario, session, pending, storage } = await prepareHeldInbox(t, { marked });
+      assertHeldPosition(scenario, session, 1);
+      const count = scenario.requests.length;
+      pending.resolve({ ok });
+      await flush();
+      await holdClock(t, 1000);
+      assert.equal(scenario.requests.length, count + 1);
+      assert.equal(scenario.delivered.filter((id) => id === '2').length, ok ? 1 : 2);
+      assert.equal(session.sync_seq, 3);
+      assert.equal(Math.max(...scenario.acks), 3);
+      await scenario.bridge.stop();
+      const restarted = inboxScenario({ session, storage, events: inboxEvents(3, true) });
+      await openInbox(t, restarted);
+      assert.deepEqual(restarted.delivered, []);
+    });
+  }
+
+  test(mode + ' continues delivering while the original handler is pending across two reconnects', async (t) => {
+    enableHoldClock(t);
+    const { scenario, session, pending } = await prepareHeldInbox(t, { marked });
+    assert.ok(scenario.delivered.includes('3'));
+    await reopenHeldInbox(t, scenario);
+    assertHeldPosition(scenario, session, 1);
+    assert.equal(scenario.delivered.filter((id) => id === '2').length, 1);
+    assert.equal(scenario.delivered.filter((id) => id === '3').length, 1);
+    scenario.bridge.injectFrame('org1', msgFrame({ id: 4, conversation_id: 'c2' }));
+    await flush();
+    assert.equal(scenario.delivered.at(-1), '4');
+    pending.resolve({ ok: false });
+    await flush();
+    await holdClock(t, 1000);
+    assert.equal(scenario.delivered.filter((id) => id === '2').length, 2);
+  });
+
+  test(mode + ' queues recovery when the handler fails before the sweep ends', async (t) => {
+    enableHoldClock(t);
+    const { scenario, session, pending, later } = await prepareHeldInbox(t, {
+      marked,
+      deliver: async (message, attempts, gate) => {
+        if (message.messageId === '3') return gate.promise;
+        return { ok: message.messageId !== '2' || attempts >= 3 };
+      },
+    });
+    assertHeldPosition(scenario, session, 1);
+    const requests = scenario.requests.length;
+    pending.resolve({ ok: false });
+    await flush();
+    assert.equal(scenario.requests.length, requests, 'original sweep is still delivering m3');
+    later.resolve({ ok: true });
+    await flush();
+    await holdClock(t, 1000);
+    assert.equal(scenario.requests.length, requests + 1);
+    assertHeldPosition(scenario, session, 1);
+    await holdClock(t, 2000);
+    if (!marked) {
+      assert.equal(scenario.requests.length, requests + 1);
+      await reopenHeldInbox(t, scenario);
+    }
+    assert.equal(scenario.requests.length, requests + 2);
+    assert.equal(scenario.delivered.filter((id) => id === '2').length, 3);
+    assert.equal(session.sync_seq, 3);
+  });
+
+  for (const close of ['stop', 'disconnect', 'fatal close']) {
+    test(mode + ' cancels pending recovery on ' + close, async (t) => {
+      enableHoldClock(t);
+      const { scenario, session, pending } = await prepareHeldInbox(t, { marked });
+      assertHeldPosition(scenario, session, 1);
+      if (close === 'stop') await scenario.bridge.stop();
+      else scenario.sockets.at(-1).emit('close', close === 'disconnect' ? 1006 : 4007, Buffer.alloc(0));
+      const requests = scenario.requests.length;
+      const acks = scenario.acks.length;
+      pending.resolve({ ok: false });
+      await flush();
+      await holdClock(t, 3000);
+      assert.equal(scenario.requests.length, requests);
+      assert.equal(scenario.acks.length, acks);
+    });
+  }
+}
+
+test('marked inbox recovers a realtime failure by gap check while its cursor is zero', async (t) => {
+  enableHoldClock(t);
+  let attempts = 0;
+  const session = { inbox_started: true };
+  const events = [];
+  const scenario = inboxScenario({
+    storage: heldInboxStorage(), events, session,
+    deliver: async (message) => ({ ok: message.messageId !== '1' || ++attempts > 1 }),
+  });
+  await openInbox(t, scenario);
+  assert.deepEqual(scenario.requests, [0]);
+  events.push(...inboxEvents(2, true));
+  scenario.bridge.injectFrame('org1', msgFrame({ id: 1 }));
+  await flush();
+  scenario.bridge.injectFrame('org1', msgFrame({ id: 2 }));
+  await flush();
+  assertHeldPosition(scenario, session, 0);
+  await holdClock(t, 20_000);
+  assert.deepEqual(scenario.requests, [0, 0]);
+  assert.deepEqual(scenario.delivered, ['1', '2', '1']);
+  assert.equal(session.sync_seq, 2);
+  assert.equal(Math.max(...scenario.acks), 2);
+});
+
+test('ordinary catch-up releases a full sweep and gap checks drain the remainder', async (t) => {
+  enableHoldClock(t);
+  const { scenario, session, pending } = await prepareHeldInbox(t, { marked: false, count: 2050 });
+  assert.equal(session.sync_seq, 2001);
+  assert.equal(Math.max(...scenario.acks), 2001);
+  assert.equal(scenario.delivered.length, 2000);
+  await holdClock(t, 20_000);
+  assert.equal(session.sync_seq, 2051);
+  assert.equal(new Set(scenario.delivered).size, 2050);
+  assert.equal(scenario.delivered.length, 2050);
+  pending.resolve({ ok: false });
+  await flush();
+});
+
+test('ordinary catch-up waits for a new gap after releasing a full sweep and the original succeeds', async (t) => {
+  enableHoldClock(t);
+  const { scenario, session, pending } = await prepareHeldInbox(t, { marked: false, count: 2050 });
+  assert.equal(session.sync_seq, 2001);
+  assert.equal(Math.max(...scenario.acks), 2001);
+  const count = scenario.requests.length;
+  pending.resolve({ ok: true });
+  await flush();
+  await holdClock(t, 20_000);
+  assert.equal(scenario.requests.length, count);
+  scenario.bridge.injectFrame('org1', msgFrame({ id: 2052 }));
+  await flush();
+  await holdClock(t, 20_000);
+  assert.equal(scenario.delivered.length, 2051);
+  assert.equal(new Set(scenario.delivered).size, 2051);
+});
+
+test('marked first catch-up holds a full sweep through a ledger gap check', async (t) => {
+  enableHoldClock(t);
+  const { scenario, session, pending } = await prepareHeldInbox(t, { marked: true, count: 2050 });
+  assert.equal(scenario.delivered.length, 2000);
+  const count = scenario.requests.length;
+  await holdClock(t, 20_000);
+  assert.equal(scenario.requests.length, count);
+  assertHeldPosition(scenario, session, 1);
+  pending.resolve({ ok: false });
+  await flush();
+  await holdClock(t, 1000);
+  assert.equal(session.sync_seq, 2051);
+  assert.equal(Math.max(...scenario.acks), 2051);
+  assert.equal(scenario.delivered.filter((id) => id === '2').length, 2);
+  assert.equal(new Set(scenario.delivered).size, 2051);
+  assert.equal(scenario.delivered.length, 2052);
+});
+
+for (const trigger of ['gap check', 'reconnect']) {
+  test('durable live lookup failure recovers the full message once after ' + trigger, async (t) => {
+    enableHoldClock(t);
+    const events = [];
+    const recoveredTexts = [];
+    let lookups = 0;
+    const scenario = inboxScenario({
+      session: { sync_seq: 1 }, events, storage: heldInboxStorage(),
+      lookup: async (seq) => {
+        if (seq === 2 && ++lookups === 1) {
+          throw Object.assign(new Error('temporarily unavailable'), { status: 503 });
+        }
+      },
+      deliver: async (message) => {
+        if (message.messageId === '2') recoveredTexts.push(message.text);
+        return { ok: true };
+      },
+    });
+    await openInbox(t, scenario);
+    scenario.bridge.injectFrame('org1', msgFrame({ id: 2 }));
+    await flush();
+    assert.equal(lookups, 1);
+    assert.deepEqual(scenario.delivered, []);
+
+    if (trigger === 'gap check') {
+      events.push(...inboxEvents(3, true));
+      scenario.bridge.injectFrame('org1', msgFrame({ id: 3 }));
+      await flush();
+      await holdClock(t, 20_000);
+      assert.deepEqual(scenario.delivered, ['3', '2']);
+    } else {
+      events.push(...inboxEvents(2, true));
+      await reopenHeldInbox(t, scenario);
+      assert.deepEqual(scenario.delivered, ['2']);
+    }
+    assert.deepEqual(recoveredTexts, ['hello']);
+  });
+}
+
+test('non-durable live lookup failure still delivers immediately', async (t) => {
+  let lookups = 0;
+  const scenario = inboxScenario({
+    session: { sync_seq: 1 }, storage: memoryStorage(), numericIds: true,
+    lookup: async (seq) => {
+      if (seq === 2 && ++lookups === 1) {
+        throw Object.assign(new Error('temporarily unavailable'), { status: 503 });
+      }
+    },
+  });
+  await openInbox(t, scenario);
+  scenario.bridge.injectFrame('org1', msgFrame({ id: 2 }));
+  await flush();
+  assert.equal(lookups, 1);
+  assert.deepEqual(scenario.delivered, ['2']);
+});
+
+test('durable ordinary catch-up advances past a failed detail lookup', async (t) => {
+  const session = { sync_seq: 1 };
+  let failedMessageLookups = 0;
+  const laterTexts = [];
+  const scenario = inboxScenario({
+    session, events: inboxEvents(3, true), storage: heldInboxStorage(),
+    lookup: async (seq) => {
+      if (seq === 2 && ++failedMessageLookups === 1) {
+        throw Object.assign(new Error('temporarily unavailable'), { status: 503 });
+      }
+    },
+    deliver: async (message) => {
+      if (message.messageId === '3') laterTexts.push(message.text);
+      return { ok: true };
+    },
+  });
+  await openInbox(t, scenario);
+  assert.deepEqual(scenario.requests, [1]);
+  assert.equal(failedMessageLookups, 1);
+  assert.deepEqual(laterTexts, ['hello']);
+  assert.equal(session.sync_seq, 3);
+  assert.deepEqual(scenario.acks, [3]);
+});
+
+for (const marked of [false, true]) {
+  const mode = marked ? 'marked inbox' : 'saved position';
+  test('gap recovery holds the cursor for a pending realtime delivery without disconnecting (' + mode + ')', async (t) => {
+    enableHoldClock(t);
+    const pending = deferredInboxDelivery();
+    let attempts = 0;
+    const cursor = marked ? 0 : 1;
+    const session = marked ? { inbox_started: true } : { sync_seq: cursor };
+    const events = [];
+    const scenario = inboxScenario({
+      storage: heldInboxStorage(), events, session,
+      deliver: async (message) => message.messageId === '2' && ++attempts === 1
+        ? pending.promise : { ok: true },
+    });
+    await openInbox(t, scenario);
+    events.push(...inboxEvents(3, true));
+    scenario.bridge.injectFrame('org1', msgFrame({ id: 2 }));
+    scenario.bridge.injectFrame('org1', msgFrame({ id: 3 }));
+    await flush();
+    await holdClock(t, 20_000);
+    assert.deepEqual(scenario.requests, [cursor, cursor]);
+    assertHeldPosition(scenario, session, 1);
+    pending.resolve({ ok: false });
+    await flush();
+    assert.deepEqual(scenario.delivered, marked ? ['2', '3', '1', '2'] : ['2', '3', '2']);
+    assert.equal(session.sync_seq, 3);
+  });
+}
+
+for (const kind of ['default', 'memory', 'file']) {
+  test('ordinary reconnect preserves legacy cursors and acknowledgments with ' + kind + ' storage', async (t) => {
+    enableHoldClock(t);
+    const directory = kind === 'file' ? await mkdtemp(join(tmpdir(), 'inbox-legacy-')) : null;
+    const storage = kind === 'default' ? undefined : directory ? inboxFileStorage(directory) : memoryStorage();
+    const session = { sync_seq: 1 };
+    const events = [];
+    const pending = deferredInboxDelivery();
+    const repeated = deferredInboxDelivery();
+    let attempts = 0;
+    const scenario = inboxScenario({ storage, events, session, numericIds: true, deliver: async (message) => {
+      if (message.messageId !== '2') return { ok: true };
+      return ++attempts === 1 ? pending.promise : repeated.promise;
+    } });
+    try {
+      await openInbox(t, scenario);
+      scenario.bridge.injectFrame('org1', msgFrame({ id: 2 }));
+      await flush();
+      events.push(...inboxEvents(3, true));
+      await reopenHeldInbox(t, scenario);
+      assert.deepEqual(scenario.requests, [1, 1]);
+      assertHeldPosition(scenario, session, 1);
+      assert.deepEqual(scenario.delivered, ['2', '2']);
+      repeated.resolve({ ok: true });
+      await flush();
+      assert.deepEqual(scenario.acks, [1, 3]);
+      assert.deepEqual(scenario.delivered, ['2', '2', '3']);
+      assert.equal(session.sync_seq, 3);
+      pending.resolve({ ok: true });
+      await flush();
+      await scenario.bridge.stop();
+      const restarted = inboxScenario({ storage, session, events, numericIds: true });
+      await openInbox(t, restarted);
+      assert.deepEqual(restarted.requests, [3]);
+      assert.deepEqual(restarted.acks, [3]);
+      assert.deepEqual(restarted.delivered, []);
+      await restarted.bridge.stop();
+    } finally {
+      await scenario.bridge.stop();
+      if (directory) await rm(directory, { recursive: true });
+    }
+  });
+}
+
+test('held inbox crash fixture', { skip: !process.env.TEST_HELD_INBOX_DIRECTORY }, async (t) => {
+  enableHoldClock(t);
+  const directory = process.env.TEST_HELD_INBOX_DIRECTORY;
+  const mode = process.env.TEST_HELD_INBOX_MODE;
+  const count = mode === 'large' ? 1901 : mode === 'released' ? 2050 : 2;
+  const marked = mode === 'marked';
+  const storage = heldInboxStorage(inboxFileStorage(directory));
+  // Finish each file write inside the virtual timer callback. Advancing the
+  // clock alone cannot guarantee a real asynchronous filesystem write finished.
+  storage.set = async (key, value) => { writeFileSync(join(directory, key), value); };
+  const { scenario, session } = await prepareHeldInbox(t, {
+    marked, count, storage, gapOnly: mode === 'gap',
+  });
+  if (mode === 'gap') {
+    scenario.bridge.injectFrame('org1', msgFrame({ id: 3 }));
+    await flush();
+    await holdClock(t, 20_000);
+    assert.deepEqual(scenario.requests, [1, 1]);
+  }
+  assert.equal(scenario.delivered.length, count + Number(marked) -
+    (mode === 'released' ? 50 : 0));
+  if (mode === 'released') {
+    assert.equal(session.sync_seq, 2001);
+    assert.equal(Math.max(...scenario.acks), 2001);
+    await holdClock(t, 20_000);
+    assert.equal(session.sync_seq, 2051);
+    assert.equal(scenario.delivered.length, 2050);
+    assert.equal(new Set(scenario.delivered).size, 2050);
+  } else {
+    assertHeldPosition(scenario, session, 1);
+  }
+  const file = 'inbox-org1.json';
+  if (mode === 'before-write') {
+    assert.deepEqual(JSON.parse(await storage.get(file)), { acked_seq: 1, received: [] });
+  } else {
+    await holdClock(t, 1000);
+    const ledger = JSON.parse(await storage.get(file));
+    assert.equal(ledger.acked_seq, 1);
+    assert.equal(ledger.received.length, count - 1);
+    assert.equal(ledger.received.at(-1), count + 1);
+  }
+  await storage.set('session.json', JSON.stringify(session));
+  process.kill(process.pid, 'SIGKILL');
+});
+
+for (const [mode, count, replay] of [
+  ['ordinary', 2, ['2']],
+  ['marked', 2, ['2']],
+  ['large', 1901, ['2']],
+  ['released', 2050, []],
+  ['before-write', 2, ['2', '3']],
+  ['gap', 2, ['2']],
+]) {
+  test('held inbox restart after process kill: ' + mode, async (t) => {
+    const directory = await mkdtemp(join(tmpdir(), 'held-inbox-'));
+    let restarted;
+    try {
+      const child = spawnSync(process.execPath, [
+        '--test-name-pattern=^held inbox crash fixture$', fileURLToPath(import.meta.url),
+      ], {
+        env: {
+          ...process.env, TEST_HELD_INBOX_DIRECTORY: directory, TEST_HELD_INBOX_MODE: mode,
+        },
+        encoding: 'utf8', timeout: 10000,
+      });
+      assert.equal(child.signal, 'SIGKILL', child.stdout + child.stderr);
+      const storage = heldInboxStorage(inboxFileStorage(directory));
+      const session = JSON.parse(await storage.get('session.json'));
+      restarted = inboxScenario({ storage, session, events: inboxEvents(count + 1, true) });
+      await openInbox(t, restarted);
+      assert.deepEqual(restarted.delivered, replay);
+      assert.equal(session.sync_seq, count + 1);
+    } finally {
+      await restarted?.bridge.stop();
+      await rm(directory, { recursive: true });
+    }
+  });
+}
+
+test('marked inbox without durable storage skips a gap sweep at cursor zero', async (t) => {
+  enableHoldClock(t);
+  const pending = deferredInboxDelivery();
+  const session = { inbox_started: true };
+  const events = [];
+  let attempts = 0;
+  let gapChecks = 0;
+  const scenario = inboxScenario({
+    session, events, numericIds: true,
+    logger: {
+      ...quietLogger,
+      info: (_org, line) => {
+        if (line?.includes('inbox-ledger: gap persisted')) gapChecks += 1;
+      },
+    },
+    deliver: async (message) => message.messageId === '1' && ++attempts === 1
+      ? pending.promise : { ok: true },
+  });
+  await openInbox(t, scenario);
+  events.push(...inboxEvents(2, true));
+  scenario.bridge.injectFrame('org1', msgFrame({ id: 1 }));
+  scenario.bridge.injectFrame('org1', msgFrame({ id: 2 }));
+  await flush();
+  await holdClock(t, 20_000);
+  assert.equal(gapChecks, 1);
+  assert.deepEqual(scenario.requests, [0]);
+  assert.deepEqual(scenario.delivered, ['1', '2']);
+  assert.equal(session.sync_seq, undefined);
+  assert.deepEqual(scenario.acks, []);
+  pending.resolve({ ok: false });
+  await flush();
+  await reopenHeldInbox(t, scenario);
+  assert.deepEqual(scenario.requests, [0, 0]);
+  assert.deepEqual(scenario.delivered, ['1', '2', '1']);
+  assert.equal(session.sync_seq, 2);
+});
+
+test('first catch-up retries a failed sync request on the same connection', async (t) => {
+  enableHoldClock(t);
+  let syncCalls = 0;
+  const session = { inbox_started: true };
+  const scenario = inboxScenario({
+    session, events: inboxEvents(1, true), numericIds: true,
+    sync: () => {
+      if (++syncCalls === 1) {
+        throw Object.assign(new Error('temporarily unavailable'), { status: 503 });
+      }
+    },
+  });
+  await openInbox(t, scenario);
+  assert.deepEqual(scenario.requests, [0]);
+  assert.deepEqual(scenario.delivered, []);
+  assert.deepEqual(scenario.acks, []);
+  await holdClock(t, 1000);
+  assert.equal(scenario.sockets.length, 1);
+  assert.deepEqual(scenario.requests, [0, 0]);
+  assert.deepEqual(scenario.delivered, ['1']);
+  assert.deepEqual(scenario.acks, [1]);
+  assert.equal(session.sync_seq, 1);
+});
+
+test('durable reconnect catches up after an earlier sweep finishes', async (t) => {
+  enableHoldClock(t);
+  const pending = deferredInboxDelivery();
+  const session = { sync_seq: 1 };
+  const events = inboxEvents(3, true);
+  const missed = events.pop();
+  const scenario = inboxScenario({
+    session, events, storage: heldInboxStorage(),
+    deliver: async (message) => message.messageId === '2' ? pending.promise : { ok: true },
+  });
+  await openInbox(t, scenario);
+  assert.deepEqual(scenario.requests, [1]);
+  assert.deepEqual(scenario.delivered, ['2']);
+  events.push(missed);
+  await reopenHeldInbox(t, scenario);
+  assert.equal(scenario.sockets.length, 2);
+  assert.deepEqual(scenario.requests, [1]);
+  assert.deepEqual(scenario.delivered, ['2']);
+  pending.resolve({ ok: true });
+  await flush();
+  assert.deepEqual(scenario.requests, [1, 1]);
+  assert.deepEqual(scenario.delivered, ['2', '3']);
+  assert.deepEqual(scenario.acks, [3]);
+  assert.equal(session.sync_seq, 3);
 });

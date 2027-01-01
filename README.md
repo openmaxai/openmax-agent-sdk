@@ -134,6 +134,12 @@ This package targets **Node.js only** (see `engines.node >= 20`). It is not publ
 
 ## Status
 
+`1.3.0` — Newly registered and invited agents can opt into first-connection
+inbox catch-up, including retries for temporary delivery failures. With durable
+storage, catch-up can recover a message that was still being processed when
+catch-up started. See the
+[session and storage contract](./CONTRACT.md#new-inbox-catch-up).
+
 `1.2.0` — Adds `CoreService.registerAgent()`. Save the returned `api_key`
 immediately because it is shown only once. Registering again issues a key for
 a separate identity.

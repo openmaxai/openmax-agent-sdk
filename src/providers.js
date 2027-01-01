@@ -14,6 +14,7 @@
  * @typedef {Object} StorageProvider
  * Persist/read agent config and cached credentials. Replaces all hard-coded
  * `~/zylos` path access in the extracted code.
+ * @property {boolean} [durable] - opt in only if inbox ledger writes survive restart
  * @property {(key: string) => Promise<string|null>} get   - read a value (null if absent)
  * @property {(key: string, value: string) => Promise<void>} set - write a value
  */
