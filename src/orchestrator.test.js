@@ -1831,3 +1831,196 @@ test('durable reconnect catches up after an earlier sweep finishes', async (t) =
   assert.deepEqual(scenario.acks, [3]);
   assert.equal(session.sync_seq, 3);
 });
+
+test('owner lookup retries before opening a marked inbox', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const org = baseOrg({ owner: {}, access: { dmPolicy: 'owner' } });
+  const scenario = inboxScenario({
+    org, session: { inbox_started: true }, events: inboxEvents(2),
+  });
+  t.after(() => scenario.bridge.stop());
+  const http = scenario.bridge.http;
+  const get = http.getForOrg.bind(http);
+  let ready = false;
+  http.getForOrg = async (orgId, path) => {
+    if (path.endsWith('/members/self1')) {
+      if (!ready) throw new Error('Member service unavailable');
+      return { member_id: 'self1', owner_member_id: 'u1' };
+    }
+    const response = await get(orgId, path);
+    return path.endsWith('/messages/m1') ? { ...response, sender_id: 'u2' } : response;
+  };
+
+  await scenario.bridge.start();
+  await flush();
+  assert.equal(scenario.sockets.length, 0);
+  t.mock.timers.tick(1000);
+  await flush();
+  assert.equal(scenario.sockets.length, 0);
+  ready = true;
+  t.mock.timers.tick(2000);
+  await flush();
+  assert.equal(scenario.sockets.length, 1);
+  assert.equal(org.owner.member_id, 'u1');
+  scenario.sockets[0].emit('open');
+  await flush();
+  assert.deepEqual(scenario.delivered, ['m2']);
+});
+
+test('owner lookup permits an established owner and an empty platform owner', async (t) => {
+  const { http } = makeHttp([]);
+  const existing = baseOrg();
+  const empty = baseOrg({ org_id: 'org2', owner: {}, access: { dmPolicy: 'owner' } });
+  http.getForOrg = async (orgId, path) => {
+    assert.equal(orgId, 'org2');
+    assert.match(path, /\/members\/self1$/);
+    return { member_id: 'self1' };
+  };
+  const { bridge, sockets } = makeBridge({
+    http, orgConfigs: [existing, empty], inbound: { deliver: async () => ({ ok: true }) },
+  });
+  t.after(() => bridge.stop());
+  await bridge.start();
+  await flush();
+  assert.equal(sockets.length, 2);
+  assert.equal(existing.owner.member_id, 'owner1');
+  assert.equal(empty.owner.member_id, undefined);
+});
+
+for (const nameSync of [undefined, async () => ({ nameReady: true, displayName: 'Bot' })]) {
+  test('owner lookup precedes URL selection with ' + (nameSync ? 'name-only sync' : 'no name sync'), async (t) => {
+    const { http } = makeHttp([]);
+    const org = baseOrg({ owner: {} });
+    http.getForOrg = async () => ({ member_id: 'self1', owner_member_id: 'platform-owner' });
+    const owners = [];
+    const { bridge, sockets } = makeBridge({
+      http, orgConfigs: [org], inbound: { deliver: async () => ({ ok: true }) },
+      callbacks: { syncSelf: nameSync },
+      ws: nameSync ? {
+        urlProvider: async (config) => {
+          owners.push(config.owner.member_id);
+          return 'wss://test/ws';
+        },
+      } : { urlProvider: null },
+    });
+    if (!nameSync) bridge.tokenManager = {
+      getAccessToken: async () => 'token',
+      getWsTicket: async () => { owners.push(org.owner.member_id); return 'ticket'; },
+    };
+    t.after(() => bridge.stop());
+    await bridge.start();
+    await flush();
+    assert.equal(sockets.length, 1);
+    assert.deepEqual(owners, ['platform-owner']);
+  });
+}
+
+test('owner lookup resolves missing member IDs within each organization', async (t) => {
+  const { http } = makeHttp([]);
+  const first = baseOrg({ owner: {}, self: { display_name: 'Bot' } });
+  const second = baseOrg({ org_id: 'org2', owner: {}, self: { display_name: 'Bot' } });
+  http.getForOrg = async (orgId, path) => {
+    if (orgId === 'org2') throw new Error('Member service unavailable');
+    if (path.endsWith('/me')) return { member_id: 'self1' };
+    assert.match(path, /\/members\/self1$/);
+    return { member_id: 'self1', owner_member_id: 'org1-owner' };
+  };
+  const { bridge, sockets } = makeBridge({
+    http, orgConfigs: [first, second], inbound: { deliver: async () => ({ ok: true }) },
+  });
+  t.after(() => bridge.stop());
+  await bridge.start();
+  await flush();
+  assert.equal(sockets.length, 1);
+  assert.equal(first.owner.member_id, 'org1-owner');
+  assert.equal(second.owner.member_id, undefined);
+});
+
+test('owner lookup waits when the current member ID is missing', async (t) => {
+  const { http } = makeHttp([
+    { match: (url) => url.endsWith('/me'), data: {} },
+  ]);
+  const org = baseOrg({ owner: {}, self: { display_name: 'Bot' } });
+  const { bridge, sockets } = makeBridge({
+    http, orgConfigs: [org], inbound: { deliver: async () => ({ ok: true }) },
+  });
+  t.after(() => bridge.stop());
+  await bridge.start();
+  await flush();
+  assert.equal(sockets.length, 0);
+  assert.equal(org.owner.member_id, undefined);
+});
+
+for (const record of ['text', {}, { member_id: 'another-member' }]) {
+  test('owner lookup waits for a matching member record', async (t) => {
+    const { http } = makeHttp([]);
+    const org = baseOrg({ owner: {} });
+    http.getForOrg = async () => record;
+    const { bridge, sockets } = makeBridge({
+      http, orgConfigs: [org], inbound: { deliver: async () => ({ ok: true }) },
+    });
+    t.after(() => bridge.stop());
+    await bridge.start();
+    await flush();
+    assert.equal(sockets.length, 0);
+    assert.equal(org.owner.member_id, undefined);
+  });
+}
+
+for (const phase of ['pending lookup', 'scheduled retry']) {
+  test('owner lookup stops during ' + phase, async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const { http } = makeHttp([]);
+    const org = baseOrg({ owner: {} });
+    const pending = deferredInboxDelivery();
+    let ready = false;
+    http.getForOrg = async () => ready
+      ? { member_id: 'self1', owner_member_id: 'platform-owner' }
+      : pending.promise;
+    const { bridge, sockets } = makeBridge({
+      http, orgConfigs: [org], inbound: { deliver: async () => ({ ok: true }) },
+    });
+    t.after(() => bridge.stop());
+    await bridge.start();
+    await flush();
+    if (phase === 'scheduled retry') {
+      t.mock.timers.tick(9_999);
+      await flush();
+      assert.equal(sockets.length, 0);
+      t.mock.timers.tick(1);
+      await flush();
+    }
+    await bridge.stop();
+    ready = true;
+    pending.resolve({ member_id: 'self1', owner_member_id: 'platform-owner' });
+    await flush();
+    t.mock.timers.tick(30_000);
+    await flush();
+    assert.equal(sockets.length, 0);
+    assert.equal(org.owner.member_id, undefined);
+  });
+}
+
+test('owner lookup retries after the deadline', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { http } = makeHttp([]);
+  const org = baseOrg({ owner: {} });
+  let ready = false;
+  http.getForOrg = async () => ready
+    ? { member_id: 'self1', owner_member_id: 'platform-owner' }
+    : new Promise(() => {});
+  const { bridge, sockets } = makeBridge({
+    http, orgConfigs: [org], inbound: { deliver: async () => ({ ok: true }) },
+  });
+  t.after(() => bridge.stop());
+  await bridge.start();
+  await flush();
+  t.mock.timers.tick(10_000);
+  await flush();
+  assert.equal(sockets.length, 0);
+  ready = true;
+  t.mock.timers.tick(1000);
+  await flush();
+  assert.equal(sockets.length, 1);
+  assert.equal(org.owner.member_id, 'platform-owner');
+});

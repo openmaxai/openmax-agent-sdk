@@ -813,19 +813,26 @@ export class CwsAgentBridge {
     }, { log: (...a) => this.#log(`[${orgId}]`, ...a), warn: (...a) => this.#warn(`[${orgId}]`, ...a) });
 
     const wsBaseUrl = this.wsOpts.baseUrl;
-    const urlProvider = this.wsOpts.urlProvider
-      ? () => this.wsOpts.urlProvider(orgConfig)
-      : async () => {
-          // Readiness barrier per (re)connect leg: no frame reaches the mention
-          // gate until hydration resolves. Never throws (fail-open); then mint
-          // the one-shot ws-ticket and append it to the base URL.
-          await this._hydrateSelfName(orgConfig, { maxAttempts: 1 });
-          if (!this.tokenManager) throw new Error('no tokenManager to mint ws-ticket');
-          this.#log(`[ticket] org=${orgId} requesting ws-ticket`);
-          const ticket = await this.tokenManager.getWsTicket(orgConfig.org_id);
-          this.#log(`[ticket] org=${orgId} got ws-ticket, connecting…`);
-          return `${wsBaseUrl}?ticket=${encodeURIComponent(ticket)}`;
-        };
+    const urlProvider = async () => {
+      if (!orgConfig.owner?.member_id) {
+        const ownerId = await this.#lookupStartupOwner(orgConfig);
+        if (ws.stopped) return;
+        if (ownerId && !orgConfig.owner?.member_id) {
+          orgConfig.owner = { ...orgConfig.owner, member_id: ownerId };
+        }
+      }
+      if (this.wsOpts.urlProvider) return this.wsOpts.urlProvider(orgConfig);
+
+      // Readiness barrier per (re)connect leg: no frame reaches the mention
+      // gate until hydration resolves. Never throws (fail-open); then mint
+      // the one-shot ws-ticket and append it to the base URL.
+      await this._hydrateSelfName(orgConfig, { maxAttempts: 1 });
+      if (!this.tokenManager) throw new Error('no tokenManager to mint ws-ticket');
+      this.#log(`[ticket] org=${orgId} requesting ws-ticket`);
+      const ticket = await this.tokenManager.getWsTicket(orgConfig.org_id);
+      this.#log(`[ticket] org=${orgId} got ws-ticket, connecting…`);
+      return `${wsBaseUrl}?ticket=${encodeURIComponent(ticket)}`;
+    };
 
     const ws = new WsClient({
       urlProvider,
@@ -900,6 +907,31 @@ export class CwsAgentBridge {
     this._liveOrgCount += 1;
     ws.start();
     this.#log(`[${orgId}] started`);
+  }
+
+  async #lookupStartupOwner(orgConfig) {
+    const orgId = orgConfig.org_id;
+    let timeout;
+    try {
+      const deadline = new Promise((_, reject) => {
+        timeout = setTimeout(() => reject(new Error('Owner lookup timed out')), 10_000);
+      });
+      const lookup = async () => {
+        const memberId = orgConfig.self?.member_id ||
+          (await this.http.getForOrg(orgId, this.#ap('/me')))?.member_id;
+        if (typeof memberId !== 'string' || !memberId) {
+          throw new Error('Owner lookup requires a member ID');
+        }
+        const member = await this.http.getForOrg(orgId, this.#ap(`/members/${encodeURIComponent(memberId)}`));
+        if (!member || typeof member !== 'object' || Array.isArray(member) || member.member_id !== memberId) {
+          throw new Error('Owner lookup returned an invalid member record');
+        }
+        return member.owner_member_id;
+      };
+      return await Promise.race([lookup(), deadline]);
+    } finally {
+      clearTimeout(timeout);
+    }
   }
 
   // ── lifecycle ────────────────────────────────────────────────────────────────

@@ -154,6 +154,7 @@ export class WsClient {
         return;
       }
     }
+    if (this.stopped) return;
     if (!url) {
       this.logger.error('[ws] no URL to connect to');
       if (!this.stopped) this._scheduleReconnect(false);

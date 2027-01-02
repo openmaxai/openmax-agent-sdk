@@ -283,3 +283,14 @@ test('deduper legacy callable still check-and-records (returns true on a duplica
   assert.equal(d('x'), false, 'first sighting records and returns false');
   assert.equal(d('x'), true, 'second sighting is a duplicate');
 });
+
+test('stopping while resolving a URL leaves the socket closed', async () => {
+  let resolveUrl;
+  const url = new Promise((resolve) => { resolveUrl = resolve; });
+  const { client, sockets } = makeClient({ urlProvider: () => url });
+  client.start();
+  client.stop();
+  resolveUrl('wss://example.test/ws');
+  await new Promise(setImmediate);
+  assert.equal(sockets.length, 0);
+});
